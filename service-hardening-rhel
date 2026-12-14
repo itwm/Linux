@@ -1,0 +1,256 @@
+#!/bin/bash
+
+# ============================================================
+# Nazwa:       service-hardering-rhel.sh
+# Wersja:      2.0
+# Projekt:     MWSEC - Linux Security Hardening
+# Opis:        Redukcja powierzchni ataku systemu Linux
+# Wymagania:   Linux, systemd, Bash, uprawnienia root
+#
+# Uzycie:
+#   sudo bash service-hardering-rhel.sh --audit
+#   sudo bash service-hardering-rhel.sh --apply
+#
+# UWAGA:
+#   Wylaczenie uslug moze wplynac na dzialanie aplikacji.
+#   Przed zastosowaniem zmian nalezy zweryfikowac zaleznosci.
+# ============================================================
+
+set -u
+set -o pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL=C
+
+umask 077
+
+MODE="${1:---audit}"
+LOG_FILE="/var/log/mwsec-hardening.log"
+MODULE_CONFIG="/etc/modprobe.d/99-mwsec-firewire.conf"
+ERRORS=0
+
+# ============================================================
+# Weryfikacja parametrow
+# ============================================================
+
+case "$MODE" in
+    --audit|--apply)
+        ;;
+    *)
+        echo "Uzycie: $0 [--audit|--apply]"
+        exit 1
+        ;;
+esac
+
+if [[ $# -gt 1 ]]; then
+    echo "Nieprawidlowa liczba parametrow."
+    exit 1
+fi
+
+# ============================================================
+# Weryfikacja uprawnien i srodowiska
+# ============================================================
+
+if [[ "$EUID" -ne 0 ]]; then
+    echo "[ERROR] Uruchom skrypt jako root."
+    exit 1
+fi
+
+if ! command -v systemctl >/dev/null 2>&1 ||
+   [[ ! -d /run/systemd/system ]]; then
+    echo "[ERROR] Systemd nie jest dostepny."
+    exit 1
+fi
+
+if ! touch "$LOG_FILE"; then
+    echo "[ERROR] Nie mozna utworzyc pliku logu."
+    exit 1
+fi
+
+# ============================================================
+# Funkcja logowania
+# ============================================================
+
+log() {
+    printf '[%s] %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$*" |
+        tee -a "$LOG_FILE"
+}
+
+report_error() {
+    log "[ERROR] $*"
+    ERRORS=$((ERRORS + 1))
+}
+
+# ============================================================
+# Lista uslug przeznaczonych do wylaczenia
+# ============================================================
+
+SERVICES=(
+    "postfix.service"
+    "bluetooth.service"
+    "cups.path"
+    "cups.socket"
+    "cups.service"
+    "cups-browsed.service"
+    "rpcbind.socket"
+    "rpcbind.service"
+)
+
+# ============================================================
+# Audyt i wylaczanie uslug
+# ============================================================
+
+disable_service() {
+
+    local service="$1"
+    local load_state
+    local active_state
+    local enabled_state
+
+    load_state=$(systemctl show \
+        --property=LoadState \
+        --value "$service" 2>/dev/null) || {
+        report_error "Nie mozna sprawdzic $service"
+        return
+    }
+
+    if [[ "$load_state" == "not-found" ]]; then
+        log "[SKIP] Brak jednostki: $service"
+        return
+    fi
+
+    active_state=$(systemctl is-active "$service" 2>/dev/null) || true
+    enabled_state=$(systemctl is-enabled "$service" 2>/dev/null) || true
+
+    log "[INFO] $service: $active_state / $enabled_state"
+
+    if [[ "$MODE" == "--audit" ]]; then
+        log "[AUDIT] Jednostka do weryfikacji: $service"
+        return
+    fi
+
+    if ! systemctl mask --now "$service" >>"$LOG_FILE" 2>&1; then
+        report_error "Nie mozna zablokowac $service"
+        return
+    fi
+
+    active_state=$(systemctl is-active "$service" 2>/dev/null) || true
+    enabled_state=$(systemctl is-enabled "$service" 2>/dev/null) || true
+
+    if [[ "$enabled_state" == "masked" ]] &&
+       [[ "$active_state" == "inactive" ||
+          "$active_state" == "failed" ]]; then
+
+        log "[OK] Zablokowano $service"
+
+    else
+        report_error "Nieprawidlowy stan jednostki $service"
+    fi
+}
+
+# ============================================================
+# Blokowanie modulow FireWire
+# ============================================================
+
+disable_firewire() {
+
+    local module
+    local modules=(
+        "firewire_core"
+        "firewire_ohci"
+        "firewire_sbp2"
+        "firewire_net"
+    )
+
+    log "[INFO] Weryfikacja modulow FireWire"
+
+    for module in "${modules[@]}"; do
+
+        if [[ -d "/sys/module/$module" ]]; then
+            log "[WARN] Zaladowany modul: $module"
+        else
+            log "[INFO] Modul niezaladowany: $module"
+        fi
+
+    done
+
+    if [[ "$MODE" == "--audit" ]]; then
+        log "[AUDIT] Konfiguracja FireWire pozostaje bez zmian."
+        return
+    fi
+
+    if [[ -e "$MODULE_CONFIG" ]]; then
+        log "[WARN] Istniejacy plik konfiguracji nie zostanie nadpisany."
+        log "[WARN] Zweryfikuj recznie: $MODULE_CONFIG"
+        return
+    fi
+
+    if ! cat > "$MODULE_CONFIG" <<'EOF'
+# MWSEC - FireWire hardening
+
+blacklist firewire_core
+blacklist firewire_ohci
+blacklist firewire_sbp2
+blacklist firewire_net
+
+install firewire_core /bin/false
+install firewire_ohci /bin/false
+install firewire_sbp2 /bin/false
+install firewire_net /bin/false
+EOF
+    then
+        report_error "Nie mozna zapisac konfiguracji FireWire."
+        return
+    fi
+
+    log "[OK] Utworzono $MODULE_CONFIG"
+    log "[WARN] Zweryfikuj initramfs i wykonaj kontrolowany restart."
+}
+
+# ============================================================
+# Glowna czesc skryptu
+# ============================================================
+
+log "=================================================="
+log "MWSEC 2.0 - Linux Security Hardening"
+log "Host: $(hostname)"
+log "Tryb: $MODE"
+log "=================================================="
+
+for service in "${SERVICES[@]}"; do
+    disable_service "$service"
+done
+
+disable_firewire
+
+# ============================================================
+# Weryfikacja portow nasluchujacych
+# ============================================================
+
+if command -v ss >/dev/null 2>&1; then
+
+    log "[INFO] Aktualne porty nasluchujace:"
+
+    if ! ss -lntup >>"$LOG_FILE" 2>&1; then
+        report_error "Nie mozna pobrac listy portow."
+    fi
+
+else
+    log "[WARN] Polecenie ss nie jest dostepne."
+fi
+
+# ============================================================
+# Podsumowanie
+# ============================================================
+
+log "=================================================="
+log "Liczba bledow: $ERRORS"
+log "Plik logu: $LOG_FILE"
+log "=================================================="
+
+if [[ "$ERRORS" -gt 0 ]]; then
+    exit 1
+fi
+
+exit 0
